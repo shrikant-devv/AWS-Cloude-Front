@@ -1,0 +1,182 @@
+{
+  "Comment": [
+    "Least-privilege permissions for the AgentCore Runtime execution role that",
+    "runs the Clinic Front-Desk container. Replace ACCOUNT_ID, REGION, and",
+    "TABLE_NAME before attaching. Attach alongside a trust policy allowing",
+    "bedrock-agentcore.amazonaws.com to assume the role.",
+    "Scoped deliberately: the Data_Layer only ever touches its own single table",
+    "and its four GSIs, and the voice layer only invokes the Nova Sonic model."
+  ],
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "DataLayerSingleTableAccess",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:GetItem",
+        "dynamodb:PutItem",
+        "dynamodb:UpdateItem",
+        "dynamodb:DeleteItem",
+        "dynamodb:Query",
+        "dynamodb:Scan",
+        "dynamodb:BatchGetItem",
+        "dynamodb:BatchWriteItem",
+        "dynamodb:TransactGetItems",
+        "dynamodb:TransactWriteItems",
+        "dynamodb:DescribeTable"
+      ],
+      "Resource": [
+        "arn:aws:dynamodb:REGION:ACCOUNT_ID:table/TABLE_NAME",
+        "arn:aws:dynamodb:REGION:ACCOUNT_ID:table/TABLE_NAME/index/*"
+      ]
+    },
+    {
+      "Sid": "NovaSonicBidirectionalStreaming",
+      "Effect": "Allow",
+      "Action": [
+        "bedrock:InvokeModel",
+        "bedrock:InvokeModelWithResponseStream",
+        "bedrock:InvokeModelWithBidirectionalStream"
+      ],
+      "ResourceComment": [
+        "Both real Nova Sonic ids. Note the v2 model is 'amazon.nova-2-sonic-v1:0',",
+        "NOT 'amazon.nova-sonic-v2:0' — the latter does not exist, and granting it",
+        "instead of the real v2 id fails the voice path with AccessDeniedException.",
+        "These must match strands NOVA_SONIC_V1_MODEL_ID / NOVA_SONIC_V2_MODEL_ID."
+      ],
+      "Resource": [
+        "arn:aws:bedrock:REGION::foundation-model/amazon.nova-2-sonic-v1:0",
+        "arn:aws:bedrock:REGION::foundation-model/amazon.nova-sonic-v1:0"
+      ]
+    },
+    {
+      "SidComment": [
+        "Human handover into Amazon Connect. Omit this statement entirely unless",
+        "CLINIC_CONNECT_INSTANCE_ID is set — the agent records escalations without",
+        "it and simply does not claim anyone was reached.",
+        "StartTaskContact queues a work item carrying the escalation as contact",
+        "attributes and needs no phone number. StartOutboundVoiceContact places a",
+        "real callback and additionally needs a claimed source number and the",
+        "destination country permitted on the instance.",
+        "Deliberately grants no connect:CreateInstance, no user administration and",
+        "no contact-flow editing: the agent participates in a contact centre, it",
+        "does not configure one.",
+        "Replace CONNECT_INSTANCE_ID, or drop this statement."
+      ],
+      "Sid": "HumanHandoverViaConnect",
+      "Effect": "Allow",
+      "Action": [
+        "connect:StartTaskContact",
+        "connect:StartOutboundVoiceContact",
+        "connect:StopContact"
+      ],
+      "Resource": [
+        "arn:aws:connect:REGION:ACCOUNT_ID:instance/CONNECT_INSTANCE_ID/contact/*",
+        "arn:aws:connect:REGION:ACCOUNT_ID:instance/CONNECT_INSTANCE_ID/contact-flow/*",
+        "arn:aws:connect:REGION:ACCOUNT_ID:instance/CONNECT_INSTANCE_ID/queue/*"
+      ]
+    },
+    {
+      "SidComment": [
+        "The human handover's voice, in both directions.",
+        "Polly speaks what the doctor types to the caller, and speaks the line that",
+        "tells a caller nobody was able to pick up. This was missing, and the",
+        "failure was invisible: synthesis errors are caught so a dead voice can",
+        "never drop a call, so on the deployed instance the typed handover and the",
+        "nobody-picked-up apology were silently doing nothing a caller could hear -",
+        "the dead air the apology exists to prevent. Found in the log as three",
+        "'Polly synthesis failed' warnings.",
+        "Transcribe writes down what the caller and the human said to each other,",
+        "after the call, from the stereo recording. Batch rather than streaming",
+        "because the streaming SDK pins awscrt~=0.26.1 and Nova Sonic's",
+        "bidirectional stream runs on 0.36.2 - downgrading the transport the whole",
+        "voice agent depends on, to add a transcript, is the wrong trade.",
+        "Reading the recording itself is covered by the existing s3:GetObject on",
+        "call-recordings/*, so no wider S3 access is needed.",
+        "Neither service supports resource-level permissions for these actions,",
+        "hence Resource: *. Scoped to synthesis and reading back one's own jobs:",
+        "no voice management, no custom vocabularies, no vocabulary filters."
+      ],
+      "Sid": "HandoverVoice",
+      "Effect": "Allow",
+      "Action": [
+        "polly:SynthesizeSpeech",
+        "transcribe:StartTranscriptionJob",
+        "transcribe:GetTranscriptionJob"
+      ],
+      "Resource": "*"
+    },
+    {
+      "SidComment": [
+        "Texting a patient whose appointment the clinic cancelled.",
+        "Every other path here is inbound - the patient rings, the agent answers - so",
+        "a cancelled appointment was invisible to the person it belonged to and they",
+        "would have arrived to a locked door.",
+        "sns:Publish with no Resource is how SNS sends to a phone number: an SMS to a",
+        "bare PhoneNumber has no topic ARN to scope to. Deliberately grants no",
+        "topic or subscription management: this sends one message, it does not",
+        "administer a messaging platform."
+      ],
+      "Sid": "PatientNotifications",
+      "Effect": "Allow",
+      "Action": ["sns:Publish"],
+      "Resource": "*"
+    },
+    {
+      "SidComment": [
+        "Two prefixes, both in CLINIC_RECORDINGS_BUCKET / CLINIC_DOCUMENTS_BUCKET.",
+        "call-recordings/ is call audio, written only when CLINIC_RECORDINGS_BUCKET",
+        "is set. clinic-documents/ holds the clinic briefing the agent reads at the",
+        "start of every session — without GetObject on it the call still connects",
+        "but the agent answers with no knowledge of the clinic.",
+        "Deliberately grants no s3:DeleteObject: audio is expired by a bucket",
+        "lifecycle rule, not by the application.",
+        "Replace RECORDINGS_BUCKET."
+      ],
+      "Sid": "CallRecordingsAndDocuments",
+      "Effect": "Allow",
+      "Action": ["s3:PutObject", "s3:GetObject", "s3:ListBucket"],
+      "Resource": [
+        "arn:aws:s3:::RECORDINGS_BUCKET",
+        "arn:aws:s3:::RECORDINGS_BUCKET/call-recordings/*",
+        "arn:aws:s3:::RECORDINGS_BUCKET/clinic-documents/*"
+      ]
+    },
+    {
+      "SidComment": [
+        "Only needed when recordings use SSE-KMS (CLINIC_RECORDINGS_SSE=aws:kms).",
+        "Replace REGION, ACCOUNT_ID, and KMS_KEY_ID, or drop this statement when",
+        "using the default AES256 (S3-managed) encryption."
+      ],
+      "Sid": "CallRecordingsKms",
+      "Effect": "Allow",
+      "Action": ["kms:GenerateDataKey", "kms:Decrypt"],
+      "Resource": "arn:aws:kms:REGION:ACCOUNT_ID:key/KMS_KEY_ID"
+    },
+    {
+      "Sid": "ContainerImagePull",
+      "Effect": "Allow",
+      "Action": [
+        "ecr:GetAuthorizationToken",
+        "ecr:BatchCheckLayerAvailability",
+        "ecr:GetDownloadUrlForLayer",
+        "ecr:BatchGetImage"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "Observability",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogGroup",
+        "logs:CreateLogStream",
+        "logs:PutLogEvents",
+        "logs:DescribeLogStreams",
+        "xray:PutTraceSegments",
+        "xray:PutTelemetryRecords",
+        "cloudwatch:PutMetricData"
+      ],
+      "Resource": "*"
+    }
+  ]
+}
